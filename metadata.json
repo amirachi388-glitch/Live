@@ -1,0 +1,6 @@
+{
+  "name": "بثّ الدار — Dar Cast",
+  "description": "بث الأفلام والمقاطع المحلية من جوالك مباشرة إلى شاشة التلفاز عبر شبكة الواي فاي المنزلية بتقنية WebRTC وريموت لمسي فائق السلاسة.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

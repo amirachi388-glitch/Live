@@ -1,0 +1,111 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --obsidian-bg: #040508;
+    --tv-bg: #030407;
+    --surface-card: #0e111a;
+    --surface-drawer: #0b0e16;
+    --hairline: rgba(255, 255, 255, 0.08);
+    --pearl: #f5f5f7;
+    --dawn-blue: #7ab8ff;
+    color-scheme: dark;
+  }
+
+  * {
+    -webkit-tap-highlight-color: transparent;
+    box-sizing: border-box;
+  }
+
+  html,
+  body,
+  #root {
+    min-height: 100%;
+    background-color: #040508;
+    color: #f5f5f7;
+    font-family: 'IBM Plex Sans Arabic', system-ui, -apple-system, sans-serif;
+    overscroll-behavior: none;
+  }
+
+  button,
+  [role="button"] {
+    touch-action: manipulation;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  button:focus-visible,
+  input:focus-visible,
+  a:focus-visible {
+    outline: 2px solid #7ab8ff;
+    outline-offset: 2px;
+  }
+}
+
+.font-mono-num {
+  font-family: 'IBM Plex Mono', 'IBM Plex Sans Arabic', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Ultra-soft TV ambient breathing aura (compositor-only: transform & opacity) */
+@keyframes tv-aura-breathe {
+  0%,
+  100% {
+    opacity: 0.42;
+    transform: translate3d(-50%, -50%, 0) scale(0.96);
+  }
+  50% {
+    opacity: 0.78;
+    transform: translate3d(-50%, -50%, 0) scale(1.06);
+  }
+}
+
+.tv-aura-breathe {
+  animation: tv-aura-breathe 7.5s cubic-bezier(0.37, 0, 0.63, 1) infinite;
+  will-change: transform, opacity;
+}
+
+/* Subtle cinema subtitle outline shadow (no backdrop-filter) */
+.cinema-subtitle-text {
+  text-shadow:
+    0 2px 6px rgba(0, 0, 0, 0.95),
+    0 0 2px rgba(0, 0, 0, 0.95),
+    0 1px 0 rgba(0, 0, 0, 0.9);
+}
+
+/* TV Remote focusable tactile scale (replaced rigid outline with TvFocusRing) */
+[data-tv-focusable="true"] {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease;
+  will-change: transform;
+}
+
+[data-tv-focusable="true"]:focus,
+[data-tv-focusable="true"]:focus-visible {
+  outline: none;
+}
+
+[data-tv-focusable="true"][data-tv-focused="true"] {
+  transform: scale(1.05);
+}
+
+/* Overscan safe-area margin for legacy TV bezels */
+.tv-safe-area {
+  padding: 4vh 4.5vw;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tv-aura-breathe {
+    animation: none;
+  }
+  [data-tv-focusable="true"] {
+    transition: none;
+  }
+}
