@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PhoneRemoteView } from './components/PhoneRemoteView';
 import { TvReceiverView } from './components/TvReceiverView';
 import type { AppMode } from './types/cast';
@@ -21,14 +22,17 @@ export default function App() {
     setMode(nextMode);
   };
 
-  if (mode === 'tv') {
-    return <TvReceiverView onSwitchToPhone={() => handleManualSwitch('phone')} />;
-  }
-
   return (
-    <PhoneRemoteView
-      initialPairCode={pairCode}
-      onSwitchToTv={() => handleManualSwitch('tv')}
-    />
+    <>
+      {mode === 'tv' ? (
+        <TvReceiverView onSwitchToPhone={() => handleManualSwitch('phone')} />
+      ) : (
+        <PhoneRemoteView
+          initialPairCode={pairCode}
+          onSwitchToTv={() => handleManualSwitch('tv')}
+        />
+      )}
+      <OfflineIndicator />
+    </>
   );
 }

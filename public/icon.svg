@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <radialGradient id="darcastGlow" cx="50%" cy="38%" r="60%">
+      <stop offset="0%" stop-color="#7AB8FF" stop-opacity="0.28" />
+      <stop offset="55%" stop-color="#0E111A" stop-opacity="0.65" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="1" />
+    </radialGradient>
+    <linearGradient id="frameStroke" x1="96" y1="112" x2="416" y2="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5F5F7" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#7AB8FF" stop-opacity="0.82" />
+    </linearGradient>
+    <linearGradient id="waveStroke" x1="112" y1="264" x2="256" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7AB8FF" />
+      <stop offset="100%" stop-color="#B9DAFF" />
+    </linearGradient>
+  </defs>
+
+  <!-- Deep Obsidian Cinema Canvas -->
+  <rect width="512" height="512" rx="112" fill="#000000" />
+  <rect width="512" height="512" rx="112" fill="url(#darcastGlow)" />
+  <rect x="12" y="12" width="488" height="488" rx="102" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="3" />
+
+  <!-- Minimalist Cinema Screen Frame (open bottom-left for cast signal waves) -->
+  <path
+    d="M112 224V156C112 138.327 126.327 124 144 124H368C385.673 124 400 138.327 400 156V324C400 341.673 385.673 356 368 356H284"
+    stroke="url(#frameStroke)"
+    stroke-width="24"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Center Cinema Play Prism -->
+  <path
+    d="M242 192L312 236C318.2 239.9 318.2 248.9 312 252.8L242 296.8C235.3 301 226.5 296.2 226.5 288.3V200.5C226.5 192.6 235.3 187.8 242 192Z"
+    fill="#F5F5F7"
+  />
+
+  <!-- Local Wi-Fi Cast Waves (Dawn Blue #7AB8FF) -->
+  <circle cx="132" cy="360" r="17" fill="#7AB8FF" />
+  <path
+    d="M132 308C160.719 308 184 331.281 184 360"
+    stroke="url(#waveStroke)"
+    stroke-width="22"
+    stroke-linecap="round"
+  />
+  <path
+    d="M132 258C188.333 258 234 303.667 234 360"
+    stroke="url(#waveStroke)"
+    stroke-width="22"
+    stroke-linecap="round"
+    stroke-opacity="0.92"
+  />
+</svg>

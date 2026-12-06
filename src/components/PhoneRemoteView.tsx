@@ -39,6 +39,7 @@ import {
 import { AmoledDimmer } from './AmoledDimmer';
 import { ElasticSilkScrubber } from './ElasticSilkScrubber';
 import { NotchSlider } from './NotchSlider';
+import { PWAInstallButton } from './PWAInstallButton';
 import { SpringButton } from './SpringButton';
 import { SubtitleDrawer } from './SubtitleDrawer';
 
@@ -668,6 +669,7 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
             </span>
             <span className="text-xs font-medium text-[#F5F5F7]/55">وضع الجوال</span>
           </div>
+          <PWAInstallButton />
         </header>
 
         {/* Centered Responsive Pairing Console */}
@@ -858,6 +860,7 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
           </div>
 
           <div className="flex items-center gap-2">
+            <PWAInstallButton />
             <button
               type="button"
               onClick={handleDisconnectTv}

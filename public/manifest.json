@@ -1,0 +1,35 @@
+{
+  "id": "/",
+  "name": "Dar Cast - بثّ الدار",
+  "short_name": "Dar Cast",
+  "description": "بثّ الأفلام والمقاطع المحلية من الجوال إلى التلفاز عبر Wi-Fi بتقنية WebRTC",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "lang": "ar",
+  "dir": "rtl",
+  "categories": ["entertainment", "video", "utilities"],
+  "icons": [
+    {
+      "src": "/pwa-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}
