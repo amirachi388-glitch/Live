@@ -20,10 +20,10 @@ import { useTvNavigation } from '../hooks/useTvNavigation';
 import type {
   CastMessage,
   OsdEvent,
-  PeerConnectionStatus,
   PlaybackState,
   SubtitleCue,
   SubtitleSettings,
+  TvSignalingStatus,
 } from '../types/cast';
 import { buildPairUrl, formatTime } from '../utils/media';
 import { findActiveSubtitleText } from '../utils/subtitles';
@@ -81,10 +81,9 @@ export function TvReceiverView({ onSwitchToPhone }: TvReceiverViewProps) {
   });
 
   const [pairingCode, setPairingCode] = useState<string>('0000');
-  const [status, setStatus] = useState<PeerConnectionStatus>('initializing');
-  const [statusText, setStatusText] = useState<string>(
-    'في انتظار الاتصال من جوالك على نفس شبكة Wi-Fi...'
-  );
+  const [signalingStatus, setSignalingStatus] = useState<TvSignalingStatus>('connecting');
+  const [signalingErrorCode, setSignalingErrorCode] = useState<string | null>(null);
+  const [statusText, setStatusText] = useState<string>('جاري الاتصال بخادم الربط...');
   const [phoneConnected, setPhoneConnected] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState<boolean>(
     typeof document !== 'undefined' ? Boolean(document.fullscreenElement) : false
@@ -349,31 +348,42 @@ export function TvReceiverView({ onSwitchToPhone }: TvReceiverViewProps) {
     };
   }, [isCinemaActive, handleBackAction]);
 
-  // Initialize PeerJS TV Host
+  // Initialize PeerJS TV Host with React StrictMode cancellation guard
   useEffect(() => {
+    let cancelled = false;
+
     const host = new TvCastHost({
       onCodeReady: (code) => {
+        if (cancelled) return;
         setPairingCode(code);
       },
-      onStatusChange: (nextStatus, message) => {
-        setStatus(nextStatus);
+      onSignalingChange: (nextSignaling, message, errorCode) => {
+        if (cancelled) return;
+        setSignalingStatus(nextSignaling);
+        setSignalingErrorCode(errorCode ?? null);
         if (message) setStatusText(message);
       },
       onPhoneConnected: () => {
+        if (cancelled) return;
         setPhoneConnected(true);
+        setSignalingStatus('phone-connected');
+        setSignalingErrorCode(null);
         setStatusText('متصل بجوالك — اختر فيلماً من الجوال لبدء العرض');
       },
       onPhoneDisconnected: () => {
+        if (cancelled) return;
         setPhoneConnected(false);
         handleStopCinema(false);
       },
       onRemoteStream: (stream) => {
+        if (cancelled) return;
         setRemoteStream(stream);
         if (!stream) {
           setPlayback((prev) => (prev.sourceType === 'local' ? DEFAULT_PLAYBACK : prev));
         }
       },
       onMessage: (msg: CastMessage) => {
+        if (cancelled) return;
         if (msg.type === 'playback_state') {
           const st = msg.state;
           setPlayback(st);
@@ -439,6 +449,7 @@ export function TvReceiverView({ onSwitchToPhone }: TvReceiverViewProps) {
     host.start();
 
     return () => {
+      cancelled = true;
       if (osdBadgeTimerRef.current !== null) window.clearTimeout(osdBadgeTimerRef.current);
       clearCinemaBarTimer();
       host.destroy();
@@ -937,10 +948,13 @@ export function TvReceiverView({ onSwitchToPhone }: TvReceiverViewProps) {
   }
 
   // === TV WAITING STATE (3-Meter Obsidian Cinema + Overscan Safe-Area + D-Pad Row) ===
+  const effectiveSignaling: TvSignalingStatus = phoneConnected ? 'phone-connected' : signalingStatus;
+
   return (
     <main
       ref={waitingScopeRef}
       data-state="tv-waiting"
+      data-signaling={effectiveSignaling}
       className="tv-safe-area relative flex min-h-screen w-full flex-col justify-between overflow-hidden bg-[#030407]"
     >
       <TvFocusRing
@@ -997,19 +1011,56 @@ export function TvReceiverView({ onSwitchToPhone }: TvReceiverViewProps) {
               افتح «بثّ الدار» على جوالك وأدخل هذا الكود، أو وجّه كاميرا الجوال نحو الرمز المقابل للربط المباشر.
             </p>
 
-            {/* Live Connection Status Line */}
-            <div className="mt-8 flex items-center gap-3 text-sm font-medium text-[#F5F5F7]/80 sm:text-base">
-              {phoneConnected && (
+            {/* Honest Live Signaling Status Line */}
+            <div className="mt-8 flex flex-col items-center gap-2 lg:items-start">
+              <div
+                data-testid="tv-signaling-status"
+                data-signaling-status={effectiveSignaling}
+                data-error-code={signalingErrorCode ?? ''}
+                className="flex items-center gap-3 text-sm font-medium sm:text-base"
+              >
+                {effectiveSignaling === 'connecting' && (
+                  <span
+                    aria-hidden="true"
+                    className="h-2.5 w-2.5 shrink-0 animate-pulse rounded-full bg-amber-400"
+                  />
+                )}
+                {(effectiveSignaling === 'ready' || effectiveSignaling === 'phone-connected') && (
+                  <span
+                    aria-hidden="true"
+                    className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400"
+                  />
+                )}
+                {effectiveSignaling === 'error' && (
+                  <span
+                    aria-hidden="true"
+                    className="h-2.5 w-2.5 shrink-0 rounded-full bg-rose-400"
+                  />
+                )}
+
                 <span
-                  aria-hidden="true"
-                  className="h-2.5 w-2.5 shrink-0 rounded-full bg-emerald-400"
-                />
+                  data-testid="tv-status-line"
+                  className={
+                    effectiveSignaling === 'error'
+                      ? 'text-rose-300'
+                      : effectiveSignaling === 'connecting'
+                      ? 'text-amber-200/90'
+                      : 'text-[#F5F5F7]/85'
+                  }
+                >
+                  {effectiveSignaling === 'phone-connected'
+                    ? 'متصل بجوالك — اختر فيلماً من الجوال لبدء العرض'
+                    : effectiveSignaling === 'ready'
+                    ? 'متصل بالخادم · جاهز لاستقبال جوالك'
+                    : statusText}
+                </span>
+              </div>
+
+              {effectiveSignaling === 'error' && (
+                <p className="text-xs text-[#F5F5F7]/50">
+                  إعادة محاولة تلقائية كل 4 ثوانٍ، أو اضغط «إعادة الاتصال» بالريموت.
+                </p>
               )}
-              <span data-testid="tv-status-line">
-                {status === 'connected' || phoneConnected
-                  ? 'متصل بجوالك — اختر فيلماً من الجوال لبدء العرض'
-                  : statusText}
-              </span>
             </div>
           </div>
 
@@ -1033,12 +1084,26 @@ export function TvReceiverView({ onSwitchToPhone }: TvReceiverViewProps) {
         {/* Single Horizontal D-Pad Action Row Below Pairing Card */}
         <div
           aria-label="خيارات شاشة التلفاز"
-          className="mt-7 flex w-full max-w-3xl flex-wrap items-center justify-center gap-4 sm:flex-nowrap"
+          className="mt-7 flex w-full max-w-4xl flex-wrap items-center justify-center gap-4 sm:flex-nowrap"
         >
+          {effectiveSignaling === 'error' && (
+            <button
+              type="button"
+              data-tv-focusable="true"
+              data-tv-autofocus="true"
+              data-testid="tv-reconnect-btn"
+              onClick={() => hostRef.current?.reconnectNow()}
+              className="flex min-h-[54px] flex-1 items-center justify-center gap-2.5 rounded-2xl bg-[#F5F5F7] px-6 text-sm font-bold text-[#040508] whitespace-nowrap"
+            >
+              <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              <span>إعادة الاتصال</span>
+            </button>
+          )}
+
           <button
             type="button"
             data-tv-focusable="true"
-            data-tv-autofocus="true"
+            data-tv-autofocus={effectiveSignaling !== 'error' ? 'true' : undefined}
             onClick={() => void toggleFullscreen()}
             className="flex min-h-[54px] flex-1 items-center justify-center gap-2.5 rounded-2xl border border-white/10 bg-[#0E111A] px-6 text-sm font-semibold text-[#F5F5F7] whitespace-nowrap"
           >

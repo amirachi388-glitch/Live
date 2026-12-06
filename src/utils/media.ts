@@ -1,4 +1,4 @@
-export const TV_PEER_PREFIX = 'darcast-tv-';
+export const TV_PEER_PREFIX = 'darcast-v2-tv-';
 export const STORAGE_LAST_TV_KEY = 'darcast_last_tv_code';
 export const SESSION_TV_CODE_KEY = 'darcast_tv_session_code';
 

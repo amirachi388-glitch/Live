@@ -57,6 +57,9 @@ export type TvRemoteAction =
 
 export type CastMessage =
   | { type: 'hello'; role: 'phone' | 'tv'; deviceName?: string }
+  | { type: 'ack'; role: 'tv' }
+  | { type: 'ping'; ts: number }
+  | { type: 'pong'; ts: number }
   | { type: 'playback_state'; state: PlaybackState }
   | { type: 'subtitles_load'; cues: SubtitleCue[]; settings: SubtitleSettings }
   | { type: 'subtitle_settings'; settings: SubtitleSettings }
@@ -71,6 +74,8 @@ export type CastMessage =
       isPlaying?: boolean;
       error?: string;
     };
+
+export type TvSignalingStatus = 'connecting' | 'ready' | 'phone-connected' | 'error';
 
 export type PeerConnectionStatus =
   | 'idle'

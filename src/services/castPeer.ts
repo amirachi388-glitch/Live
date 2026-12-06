@@ -1,23 +1,65 @@
-import Peer, { type DataConnection, type MediaConnection } from 'peerjs';
-import type { CastMessage, PeerConnectionStatus } from '../types/cast';
+import Peer, { type DataConnection, type MediaConnection, type PeerOptions } from 'peerjs';
+import type { CastMessage, PeerConnectionStatus, TvSignalingStatus } from '../types/cast';
 import {
-  buildTvPeerId,
   generatePairingCode,
   SESSION_TV_CODE_KEY,
   STORAGE_LAST_TV_KEY,
 } from '../utils/media';
 
-const LOCAL_SIGNAL_CHANNEL = 'darcast-local-webrtc-v1';
+const LOCAL_SIGNAL_CHANNEL = 'darcast-local-webrtc-v2';
 
-const PEER_CONFIG = {
-  debug: 0,
+/**
+ * Single shared Peer ID generator used by both TV (registration) and Phone (connection).
+ */
+export const getTvPeerId = (code: string): string => `darcast-v2-tv-${code.trim()}`;
+
+/**
+ * Reliable PeerJS signaling & WebRTC STUN configuration for home Wi-Fi, Android TV, and desktop browsers.
+ */
+export const PEER_OPTIONS: PeerOptions = {
+  secure: true,
+  debug: 1,
   config: {
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:stun2.l.google.com:19302' },
+      { urls: 'stun:stun.cloudflare.com:3478' },
     ],
   },
 };
+
+export const PHONE_CONNECT_TIMEOUT_MS = 18000;
+export const TV_RECONNECT_INTERVAL_MS = 4000;
+export const HEARTBEAT_INTERVAL_MS = 20000;
+
+export function formatPeerErrorDiagnostic(errorCode: string, tvCode?: string): string {
+  const normalized = (errorCode || 'unknown').trim().toLowerCase();
+  switch (normalized) {
+    case 'peer-unavailable':
+      return tvCode
+        ? `الكود ${tvCode} غير نشط على التلفاز (peer-unavailable)`
+        : 'الكود غير نشط على التلفاز (peer-unavailable)';
+    case 'network':
+      return 'تعذّر الوصول لخادم الإشارة (network)';
+    case 'server-error':
+      return 'خادم الإشارة لا يستجيب حالياً (server-error)';
+    case 'socket-error':
+      return 'تعذّر فتح اتصال خادم الربط (socket-error)';
+    case 'socket-closed':
+      return 'أُغلق اتصال خادم الربط (socket-closed)';
+    case 'disconnected':
+      return 'انقطع الاتصال بخادم الربط (disconnected)';
+    case 'ice-failed':
+      return 'جدار الحماية أو الشبكة منع الربط المباشر (ice-failed)';
+    case 'timeout':
+      return 'انتهت مهلة الاتصال — تأكد من ظهور الحالة الخضراء على التلفاز (timeout)';
+    case 'webrtc':
+      return 'تعذّر إنشاء قناة WebRTC المباشرة (webrtc)';
+    default:
+      return `تعذّر إتمام الربط (${normalized})`;
+  }
+}
 
 type LocalSignalPacket =
   | { kind: 'ping'; code: string; from: string }
@@ -32,7 +74,11 @@ type LocalSignalPacket =
 
 export interface TvCastHostCallbacks {
   onCodeReady: (code: string) => void;
-  onStatusChange: (status: PeerConnectionStatus, message?: string) => void;
+  onSignalingChange: (
+    signaling: TvSignalingStatus,
+    message: string,
+    errorCode?: string | null
+  ) => void;
   onPhoneConnected: () => void;
   onPhoneDisconnected: () => void;
   onRemoteStream: (stream: MediaStream | null) => void;
@@ -45,9 +91,15 @@ export class TvCastHost {
   private mediaConn: MediaConnection | null = null;
   private code = '';
   private destroyed = false;
+  private isPeerOpen = false;
+  private phoneHandshakeDone = false;
   private retryCount = 0;
 
-  // Same-browser local WebRTC fallback (allows zero-server testing across two tabs)
+  private reconnectTimerId: number | null = null;
+  private heartbeatTimerId: number | null = null;
+  private onlineHandler: (() => void) | null = null;
+
+  // Same-browser local WebRTC bridge (used when testing TV + Phone in two tabs on the same browser)
   private bc: BroadcastChannel | null = null;
   private localPc: RTCPeerConnection | null = null;
   private localDc: RTCDataChannel | null = null;
@@ -81,11 +133,30 @@ export class TvCastHost {
       initialCode = generatePairingCode();
     }
 
+    this.attachNetworkListeners();
     this.registerWithCode(initialCode);
   }
 
   public regenerateCode(): void {
     this.start(true);
+  }
+
+  public reconnectNow(): void {
+    if (this.destroyed) return;
+    this.clearReconnectTimer();
+
+    if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+      this.callbacks.onSignalingChange('connecting', 'جاري الاتصال بخادم الربط...', null);
+      try {
+        this.peer.reconnect();
+        return;
+      } catch {
+        // fall through to clean re-registration
+      }
+    }
+
+    // Re-register cleanly with current code
+    this.registerWithCode(this.code || generatePairingCode());
   }
 
   public send(message: CastMessage): void {
@@ -114,19 +185,22 @@ export class TvCastHost {
           payload: message,
         });
       } catch {
-        // ignore send errors
+        // ignore
       }
     }
   }
 
   public destroy(): void {
     this.destroyed = true;
+    this.detachNetworkListeners();
     this.cleanupConnections();
   }
 
   private registerWithCode(code: string): void {
     if (this.destroyed) return;
     this.code = code;
+    this.isPeerOpen = false;
+    this.clearReconnectTimer();
 
     try {
       sessionStorage.setItem(SESSION_TV_CODE_KEY, code);
@@ -135,25 +209,40 @@ export class TvCastHost {
     }
 
     this.callbacks.onCodeReady(code);
-    this.callbacks.onStatusChange('waiting', 'في انتظار الاتصال من جوالك على نفس شبكة Wi-Fi...');
+    // Strict honest status: before peer.on('open'), NEVER claim ready!
+    this.callbacks.onSignalingChange('connecting', 'جاري الاتصال بخادم الربط...', null);
     this.setupLocalSignalBridge();
 
-    const peerId = buildTvPeerId(code);
+    const peerId = getTvPeerId(code);
     try {
       this.peer?.destroy();
     } catch {
       // ignore
     }
 
-    const peer = new Peer(peerId, PEER_CONFIG);
+    const peer = new Peer(peerId, PEER_OPTIONS);
     this.peer = peer;
 
     peer.on('open', () => {
       if (this.destroyed || this.peer !== peer) return;
-      this.callbacks.onStatusChange(
-        'waiting',
-        'في انتظار الاتصال من جوالك على نفس شبكة Wi-Fi...'
-      );
+      this.isPeerOpen = true;
+      this.retryCount = 0;
+      this.clearReconnectTimer();
+      this.startHeartbeat();
+
+      if (this.phoneHandshakeDone) {
+        this.callbacks.onSignalingChange(
+          'phone-connected',
+          'متصل بجوالك — اختر فيلماً من الجوال لبدء العرض',
+          null
+        );
+      } else {
+        this.callbacks.onSignalingChange(
+          'ready',
+          'متصل بالخادم · جاهز لاستقبال جوالك',
+          null
+        );
+      }
     });
 
     peer.on('connection', (conn) => {
@@ -167,36 +256,65 @@ export class TvCastHost {
         }
       }
       this.dataConn = conn;
+      this.phoneHandshakeDone = false;
 
-      conn.on('open', () => {
-        if (this.destroyed) return;
-        this.callbacks.onStatusChange('connected', 'متصل بجوالك');
-        this.callbacks.onPhoneConnected();
-        this.send({ type: 'hello', role: 'tv' });
-      });
+      const completeHandshake = () => {
+        if (this.destroyed || this.dataConn !== conn) return;
+        try {
+          conn.send({ type: 'ack', role: 'tv' } satisfies CastMessage);
+        } catch {
+          // ignore
+        }
+        if (!this.phoneHandshakeDone) {
+          this.phoneHandshakeDone = true;
+          this.callbacks.onSignalingChange(
+            'phone-connected',
+            'متصل بجوالك — اختر فيلماً من الجوال لبدء العرض',
+            null
+          );
+          this.callbacks.onPhoneConnected();
+        }
+      };
 
       conn.on('data', (raw) => {
-        if (this.destroyed) return;
+        if (this.destroyed || this.dataConn !== conn) return;
         const msg = this.parseCastMessage(raw);
-        if (msg) {
-          this.callbacks.onMessage(msg);
+        if (!msg) return;
+
+        if (msg.type === 'hello') {
+          completeHandshake();
+          return;
         }
+        if (msg.type === 'ping') {
+          this.send({ type: 'pong', ts: msg.ts });
+          return;
+        }
+        this.callbacks.onMessage(msg);
       });
 
       conn.on('close', () => {
         if (this.destroyed || this.dataConn !== conn) return;
         this.dataConn = null;
+        this.phoneHandshakeDone = false;
         this.callbacks.onRemoteStream(null);
         this.callbacks.onPhoneDisconnected();
-        this.callbacks.onStatusChange(
-          'waiting',
-          'انقطع الاتصال مع الجوال — جاهز للربط مجدداً'
-        );
+        if (this.isPeerOpen) {
+          this.callbacks.onSignalingChange(
+            'ready',
+            'متصل بالخادم · جاهز لاستقبال جوالك',
+            null
+          );
+        }
       });
 
-      conn.on('error', () => {
+      conn.on('error', (err) => {
         if (this.destroyed) return;
-        this.callbacks.onStatusChange('reconnecting', 'تعثر الاتصال اللحظي مع الجوال...');
+        const codeStr = (err as { type?: string })?.type || 'webrtc';
+        this.callbacks.onSignalingChange(
+          'error',
+          formatPeerErrorDiagnostic(codeStr),
+          codeStr
+        );
       });
     });
 
@@ -237,34 +355,120 @@ export class TvCastHost {
 
     peer.on('disconnected', () => {
       if (this.destroyed || this.peer !== peer) return;
-      // Keep existing P2P stream alive, quietly try reconnecting signaling
-      try {
-        if (!peer.destroyed) {
-          peer.reconnect();
-        }
-      } catch {
-        // ignore
+      this.isPeerOpen = false;
+      if (!this.phoneHandshakeDone) {
+        this.callbacks.onSignalingChange(
+          'error',
+          formatPeerErrorDiagnostic('disconnected'),
+          'disconnected'
+        );
       }
+      this.scheduleAutoReconnect();
     });
 
     peer.on('error', (err: { type?: string }) => {
       if (this.destroyed || this.peer !== peer) return;
+      const errType = err?.type || 'network';
 
-      if (err?.type === 'unavailable-id' && this.retryCount < 6) {
+      // Auto-regenerate 4-digit code immediately if ID is already occupied (e.g., StrictMode / previous session)
+      if (errType === 'unavailable-id' && this.retryCount < 8) {
         this.retryCount += 1;
         const freshCode = generatePairingCode();
         this.registerWithCode(freshCode);
         return;
       }
 
-      if (err?.type === 'network' || err?.type === 'server-error' || err?.type === 'socket-error') {
-        // Stay ready (local same-browser bridge still works and user sees calm note)
-        this.callbacks.onStatusChange(
-          'waiting',
-          'في انتظار الاتصال من جوالك على نفس شبكة Wi-Fi...'
-        );
-      }
+      this.isPeerOpen = false;
+      this.callbacks.onSignalingChange(
+        'error',
+        formatPeerErrorDiagnostic(errType),
+        errType
+      );
+      this.scheduleAutoReconnect();
     });
+  }
+
+  private scheduleAutoReconnect(): void {
+    if (this.destroyed || this.reconnectTimerId !== null) return;
+    this.reconnectTimerId = window.setInterval(() => {
+      if (this.destroyed) {
+        this.clearReconnectTimer();
+        return;
+      }
+      const peer = this.peer;
+      if (peer && !peer.destroyed) {
+        if (peer.disconnected) {
+          try {
+            peer.reconnect();
+            return;
+          } catch {
+            // fall through to clean register
+          }
+        } else if (!this.isPeerOpen) {
+          this.registerWithCode(this.code || generatePairingCode());
+        } else {
+          this.clearReconnectTimer();
+        }
+      } else {
+        this.registerWithCode(this.code || generatePairingCode());
+      }
+    }, TV_RECONNECT_INTERVAL_MS);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimerId !== null) {
+      window.clearInterval(this.reconnectTimerId);
+      this.reconnectTimerId = null;
+    }
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimerId = window.setInterval(() => {
+      if (this.destroyed) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (this.peer && !this.peer.destroyed && this.peer.disconnected) {
+        try {
+          this.peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+      if (this.dataConn && this.dataConn.open) {
+        try {
+          this.dataConn.send({ type: 'ping', ts: Date.now() } satisfies CastMessage);
+        } catch {
+          // ignore
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimerId !== null) {
+      window.clearInterval(this.heartbeatTimerId);
+      this.heartbeatTimerId = null;
+    }
+  }
+
+  private attachNetworkListeners(): void {
+    this.detachNetworkListeners();
+    if (typeof window === 'undefined') return;
+    this.onlineHandler = () => {
+      if (!this.destroyed && !this.isPeerOpen) {
+        this.reconnectNow();
+      }
+    };
+    window.addEventListener('online', this.onlineHandler);
+  }
+
+  private detachNetworkListeners(): void {
+    if (typeof window !== 'undefined' && this.onlineHandler) {
+      window.removeEventListener('online', this.onlineHandler);
+      this.onlineHandler = null;
+    }
   }
 
   private setupLocalSignalBridge(): void {
@@ -287,14 +491,38 @@ export class TvCastHost {
       }
 
       if (pkt.kind === 'connect_req') {
-        this.callbacks.onStatusChange('connected', 'متصل بجوالك');
-        this.callbacks.onPhoneConnected();
         bc.postMessage({ kind: 'connect_ack', code: this.code, from: this.instanceId });
         return;
       }
 
       if (pkt.kind === 'msg') {
-        this.callbacks.onMessage(pkt.payload);
+        const msg = pkt.payload;
+        if (msg.type === 'hello') {
+          this.phoneHandshakeDone = true;
+          this.callbacks.onSignalingChange(
+            'phone-connected',
+            'متصل بجوالك — اختر فيلماً من الجوال لبدء العرض',
+            null
+          );
+          this.callbacks.onPhoneConnected();
+          bc.postMessage({
+            kind: 'msg',
+            code: this.code,
+            from: this.instanceId,
+            payload: { type: 'ack', role: 'tv' },
+          });
+          return;
+        }
+        if (msg.type === 'ping') {
+          bc.postMessage({
+            kind: 'msg',
+            code: this.code,
+            from: this.instanceId,
+            payload: { type: 'pong', ts: msg.ts },
+          });
+          return;
+        }
+        this.callbacks.onMessage(msg);
         return;
       }
 
@@ -321,7 +549,7 @@ export class TvCastHost {
             sdp: pc.localDescription!.toJSON(),
           });
         } catch {
-          // ignore local negotiation errors
+          // ignore
         }
         return;
       }
@@ -341,12 +569,16 @@ export class TvCastHost {
 
       if (pkt.kind === 'bye') {
         this.closeLocalPeerConnection();
+        this.phoneHandshakeDone = false;
         this.callbacks.onRemoteStream(null);
         this.callbacks.onPhoneDisconnected();
-        this.callbacks.onStatusChange(
-          'waiting',
-          'انقطع الاتصال مع الجوال — جاهز للربط مجدداً'
-        );
+        if (this.isPeerOpen) {
+          this.callbacks.onSignalingChange(
+            'ready',
+            'متصل بالخادم · جاهز لاستقبال جوالك',
+            null
+          );
+        }
       }
     };
   }
@@ -370,22 +602,22 @@ export class TvCastHost {
     pc.ondatachannel = (e) => {
       const dc = e.channel;
       this.localDc = dc;
-      dc.onopen = () => {
-        if (this.destroyed) return;
-        this.callbacks.onStatusChange('connected', 'متصل بجوالك');
-        this.callbacks.onPhoneConnected();
-        this.send({ type: 'hello', role: 'tv' });
-      };
       dc.onmessage = (msgEvent) => {
         if (this.destroyed) return;
         const msg = this.parseCastMessage(msgEvent.data);
-        if (msg) this.callbacks.onMessage(msg);
-      };
-      dc.onclose = () => {
-        if (this.destroyed) return;
-        this.callbacks.onRemoteStream(null);
-        this.callbacks.onPhoneDisconnected();
-        this.callbacks.onStatusChange('waiting', 'في انتظار الاتصال من جوالك على نفس شبكة Wi-Fi...');
+        if (!msg) return;
+        if (msg.type === 'hello') {
+          this.phoneHandshakeDone = true;
+          this.callbacks.onSignalingChange(
+            'phone-connected',
+            'متصل بجوالك — اختر فيلماً من الجوال لبدء العرض',
+            null
+          );
+          this.callbacks.onPhoneConnected();
+          this.send({ type: 'ack', role: 'tv' });
+          return;
+        }
+        this.callbacks.onMessage(msg);
       };
     };
 
@@ -409,6 +641,7 @@ export class TvCastHost {
       // ignore
     }
     this.localPc = null;
+    this.pendingLocalIce = [];
   }
 
   private parseCastMessage(raw: unknown): CastMessage | null {
@@ -427,6 +660,11 @@ export class TvCastHost {
   }
 
   private cleanupConnections(): void {
+    this.clearReconnectTimer();
+    this.stopHeartbeat();
+    this.isPeerOpen = false;
+    this.phoneHandshakeDone = false;
+
     try {
       this.mediaConn?.close();
     } catch {
@@ -459,7 +697,11 @@ export class TvCastHost {
 }
 
 export interface PhoneCastSenderCallbacks {
-  onStatusChange: (status: PeerConnectionStatus, message?: string) => void;
+  onStatusChange: (
+    status: PeerConnectionStatus,
+    message?: string,
+    errorCode?: string | null
+  ) => void;
   onConnected: (tvCode: string) => void;
   onDisconnected: (reason?: string) => void;
   onMessage: (msg: CastMessage) => void;
@@ -467,11 +709,14 @@ export interface PhoneCastSenderCallbacks {
 
 export class PhoneCastSender {
   private peer: Peer | null = null;
+  private peerOpen = false;
   private dataConn: DataConnection | null = null;
   private mediaConn: MediaConnection | null = null;
   private targetCode = '';
   private destroyed = false;
+  private handshakeCompleted = false;
   private connectTimeoutId: number | null = null;
+  private connectAttemptSeq = 0;
 
   // Same-browser local WebRTC fallback
   private bc: BroadcastChannel | null = null;
@@ -488,20 +733,26 @@ export class PhoneCastSender {
   }
 
   public connect(code: string): void {
-    this.disconnect(false);
+    const attemptSeq = ++this.connectAttemptSeq;
+    this.resetActiveConnection();
     this.destroyed = false;
+    this.handshakeCompleted = false;
     this.useLocalTransport = false;
     this.targetCode = code.trim();
 
-    this.callbacks.onStatusChange('connecting', `جارٍ الاتصال بالشاشة ${this.targetCode}...`);
+    this.callbacks.onStatusChange(
+      'connecting',
+      `جاري الاتصال بالشاشة ${this.targetCode}...`,
+      null
+    );
 
-    // Probe same-browser TV tab first (instant zero-latency local test if open in another tab)
+    // Probe same-browser TV tab first (for instant local multi-tab testing on same device)
     this.probeLocalTv(this.targetCode).then((foundLocal) => {
-      if (this.destroyed) return;
+      if (this.destroyed || attemptSeq !== this.connectAttemptSeq) return;
       if (foundLocal) {
-        this.connectViaLocalWebRtc(this.targetCode);
+        void this.connectViaLocalWebRtc(this.targetCode, attemptSeq);
       } else {
-        this.connectViaPeerJs(this.targetCode);
+        void this.connectViaPeerJs(this.targetCode, attemptSeq);
       }
     });
   }
@@ -544,9 +795,7 @@ export class PhoneCastSender {
     if (this.destroyed) return;
 
     if (this.useLocalTransport && this.localPc) {
-      // Remove previous tracks
-      const senders = this.localPc.getSenders();
-      for (const sender of senders) {
+      for (const sender of this.localPc.getSenders()) {
         try {
           this.localPc.removeTrack(sender);
         } catch {
@@ -563,15 +812,17 @@ export class PhoneCastSender {
     if (!this.peer || this.peer.destroyed) return;
     this.stopMediaStream();
 
-    const tvPeerId = buildTvPeerId(this.targetCode);
+    const tvPeerId = getTvPeerId(this.targetCode);
     const call = this.peer.call(tvPeerId, stream);
     this.mediaConn = call;
 
-    call.on('error', () => {
+    call.on('error', (err) => {
       if (this.destroyed || this.mediaConn !== call) return;
+      const errType = (err as { type?: string })?.type || 'webrtc';
       this.callbacks.onStatusChange(
         'error',
-        'تعذر إرسال بث الفيديو عبر الشبكة. تأكد أن الجهازين على نفس شبكة Wi-Fi.'
+        formatPeerErrorDiagnostic(errType, this.targetCode),
+        errType
       );
     });
 
@@ -604,22 +855,8 @@ export class PhoneCastSender {
   }
 
   public disconnect(notify = true): void {
-    this.clearTimeout();
-    if (this.useLocalTransport && this.bc && this.targetCode) {
-      try {
-        this.bc.postMessage({ kind: 'bye', code: this.targetCode, from: this.instanceId });
-      } catch {
-        // ignore
-      }
-    }
-    this.stopMediaStream();
-
-    try {
-      this.dataConn?.close();
-    } catch {
-      // ignore
-    }
-    this.dataConn = null;
+    this.connectAttemptSeq += 1;
+    this.resetActiveConnection();
 
     try {
       this.peer?.destroy();
@@ -627,31 +864,10 @@ export class PhoneCastSender {
       // ignore
     }
     this.peer = null;
-
-    try {
-      this.localDc?.close();
-    } catch {
-      // ignore
-    }
-    this.localDc = null;
-
-    try {
-      this.localPc?.close();
-    } catch {
-      // ignore
-    }
-    this.localPc = null;
-
-    try {
-      this.bc?.close();
-    } catch {
-      // ignore
-    }
-    this.bc = null;
-    this.pendingLocalIce = [];
+    this.peerOpen = false;
 
     if (notify) {
-      this.callbacks.onStatusChange('disconnected', 'تم قطع الاتصال بالتلفاز');
+      this.callbacks.onStatusChange('disconnected', 'تم قطع الاتصال بالتلفاز', null);
       this.callbacks.onDisconnected();
     }
   }
@@ -661,75 +877,177 @@ export class PhoneCastSender {
     this.disconnect(false);
   }
 
-  private connectViaPeerJs(code: string): void {
-    const peer = new Peer(PEER_CONFIG);
-    this.peer = peer;
+  /**
+   * Step 1: Guarantee Phone's Peer instance reaches 'open' BEFORE calling peer.connect().
+   */
+  private ensurePeerOpen(attemptSeq: number): Promise<Peer> {
+    if (this.peer && !this.peer.destroyed && !this.peer.disconnected && this.peerOpen) {
+      return Promise.resolve(this.peer);
+    }
 
-    this.connectTimeoutId = window.setTimeout(() => {
-      if (this.destroyed || this.peer !== peer) return;
-      if (!this.dataConn?.open) {
-        this.callbacks.onStatusChange(
-          'error',
-          'انتهت مهلة الاتصال. تأكد من فتح «بثّ الدار» على شاشة التلفاز وصحة الكود.'
-        );
-      }
-    }, 12000);
+    try {
+      this.peer?.destroy();
+    } catch {
+      // ignore
+    }
+    this.peer = null;
+    this.peerOpen = false;
 
-    peer.on('open', () => {
-      if (this.destroyed || this.peer !== peer) return;
-      const tvPeerId = buildTvPeerId(code);
-      const conn = peer.connect(tvPeerId, { reliable: true });
-      this.dataConn = conn;
+    return new Promise<Peer>((resolve, reject) => {
+      const peer = new Peer(PEER_OPTIONS);
+      this.peer = peer;
 
-      conn.on('open', () => {
-        if (this.destroyed || this.dataConn !== conn) return;
-        this.clearTimeout();
-        this.saveLastTvCode(code);
-        this.callbacks.onStatusChange('connected', 'متصل بالتلفاز');
-        this.callbacks.onConnected(code);
-        this.send({ type: 'hello', role: 'phone' });
+      let settled = false;
+
+      peer.on('open', () => {
+        if (this.destroyed || attemptSeq !== this.connectAttemptSeq || this.peer !== peer) {
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        this.peerOpen = true;
+        if (!settled) {
+          settled = true;
+          resolve(peer);
+        }
       });
 
-      conn.on('data', (raw) => {
-        if (this.destroyed) return;
-        const msg = this.parseCastMessage(raw);
-        if (msg) this.callbacks.onMessage(msg);
+      peer.on('error', (err: { type?: string }) => {
+        if (this.destroyed || this.peer !== peer) return;
+        const errType = err?.type || 'network';
+        if (!settled) {
+          settled = true;
+          reject(errType);
+        } else {
+          this.failConnection(errType, this.targetCode);
+        }
       });
 
-      conn.on('close', () => {
-        if (this.destroyed || this.dataConn !== conn) return;
-        this.clearTimeout();
-        this.callbacks.onStatusChange('disconnected', 'انقطع الاتصال بشاشة التلفاز.');
-        this.callbacks.onDisconnected('انقطع الاتصال بشاشة التلفاز.');
-      });
-
-      conn.on('error', () => {
-        if (this.destroyed) return;
-        this.clearTimeout();
-        this.callbacks.onStatusChange(
-          'error',
-          'تعذر التواصل مع التلفاز. تحقق من اتصال شبكة Wi-Fi.'
-        );
+      peer.on('disconnected', () => {
+        if (this.destroyed || this.peer !== peer) return;
+        this.peerOpen = false;
       });
     });
+  }
 
-    peer.on('error', (err: { type?: string }) => {
-      if (this.destroyed || this.peer !== peer) return;
-      this.clearTimeout();
+  private async connectViaPeerJs(code: string, attemptSeq: number): Promise<void> {
+    this.clearTimeout();
+    this.connectTimeoutId = window.setTimeout(() => {
+      if (this.destroyed || attemptSeq !== this.connectAttemptSeq || this.handshakeCompleted) return;
+      this.failConnection('timeout', code);
+    }, PHONE_CONNECT_TIMEOUT_MS);
 
-      if (err?.type === 'peer-unavailable') {
-        this.callbacks.onStatusChange(
-          'error',
-          `لم يُعثر على تلفاز بالكود ${code}. تأكد أن الكود ظاهر على شاشة التلفاز.`
-        );
+    let peer: Peer;
+    try {
+      peer = await this.ensurePeerOpen(attemptSeq);
+    } catch (errType) {
+      if (this.destroyed || attemptSeq !== this.connectAttemptSeq) return;
+      this.failConnection(typeof errType === 'string' ? errType : 'network', code);
+      return;
+    }
+
+    if (this.destroyed || attemptSeq !== this.connectAttemptSeq) return;
+
+    const tvPeerId = getTvPeerId(code);
+    // Step 2: Explicitly use JSON serialization & reliable DataChannel (never binary default)
+    const conn = peer.connect(tvPeerId, {
+      serialization: 'json',
+      reliable: true,
+    });
+    this.dataConn = conn;
+
+    // Monitor ICE state for accurate firewall/NAT diagnostics (`ice-failed`)
+    const attachIceMonitor = () => {
+      const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
+      if (!pc) return;
+      const checkIce = () => {
+        if (this.destroyed || this.dataConn !== conn || this.handshakeCompleted) return;
+        if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
+          this.failConnection('ice-failed', code);
+        }
+      };
+      pc.addEventListener('iceconnectionstatechange', checkIce);
+      pc.addEventListener('connectionstatechange', checkIce);
+    };
+    attachIceMonitor();
+
+    // Step 3: On conn.open, immediately send handshake `{ type: 'hello' }` and await TV's `{ type: 'ack' }`
+    conn.on('open', () => {
+      if (this.destroyed || this.dataConn !== conn || attemptSeq !== this.connectAttemptSeq) return;
+      attachIceMonitor();
+      try {
+        conn.send({ type: 'hello', role: 'phone' } satisfies CastMessage);
+      } catch {
+        // ignore
+      }
+    });
+
+    conn.on('data', (raw) => {
+      if (this.destroyed || this.dataConn !== conn) return;
+      const msg = this.parseCastMessage(raw);
+      if (!msg) return;
+
+      if (msg.type === 'ack') {
+        this.completeHandshake(code);
+        return;
+      }
+      if (msg.type === 'ping') {
+        this.send({ type: 'pong', ts: msg.ts });
         return;
       }
 
-      this.callbacks.onStatusChange(
-        'error',
-        'تعذر الوصول لخادم التعارف. تأكد من اتصال الجوال بالإنترنت والواي فاي.'
-      );
+      // If TV sent any valid cast message before/alongside ack, also mark handshake complete
+      if (!this.handshakeCompleted && msg.type === 'hello') {
+        this.completeHandshake(code);
+        return;
+      }
+
+      this.callbacks.onMessage(msg);
     });
+
+    conn.on('close', () => {
+      if (this.destroyed || this.dataConn !== conn) return;
+      this.clearTimeout();
+      if (this.handshakeCompleted) {
+        this.handshakeCompleted = false;
+        this.callbacks.onStatusChange('disconnected', 'انقطع الاتصال بشاشة التلفاز.', null);
+        this.callbacks.onDisconnected('انقطع الاتصال بشاشة التلفاز.');
+      }
+    });
+
+    conn.on('error', (err) => {
+      if (this.destroyed || this.dataConn !== conn) return;
+      const errType = (err as { type?: string })?.type || 'webrtc';
+      this.failConnection(errType, code);
+    });
+  }
+
+  private completeHandshake(code: string): void {
+    if (this.destroyed || this.handshakeCompleted) return;
+    this.handshakeCompleted = true;
+    this.clearTimeout();
+    this.saveLastTvCode(code);
+    this.callbacks.onStatusChange('connected', 'متصل بالتلفاز', null);
+    this.callbacks.onConnected(code);
+  }
+
+  private failConnection(errorCode: string, tvCode: string): void {
+    this.clearTimeout();
+    try {
+      this.dataConn?.close();
+    } catch {
+      // ignore
+    }
+    this.dataConn = null;
+    this.handshakeCompleted = false;
+    this.callbacks.onStatusChange(
+      'error',
+      formatPeerErrorDiagnostic(errorCode, tvCode),
+      errorCode
+    );
   }
 
   private probeLocalTv(code: string): Promise<boolean> {
@@ -762,21 +1080,10 @@ export class PhoneCastSender {
     });
   }
 
-  private async connectViaLocalWebRtc(code: string): Promise<void> {
+  private async connectViaLocalWebRtc(code: string, attemptSeq: number): Promise<void> {
     this.useLocalTransport = true;
     const bc = new BroadcastChannel(LOCAL_SIGNAL_CHANNEL);
     this.bc = bc;
-    let connectedNotified = false;
-
-    const markConnected = () => {
-      if (this.destroyed || connectedNotified) return;
-      connectedNotified = true;
-      this.clearTimeout();
-      this.saveLastTvCode(code);
-      this.callbacks.onStatusChange('connected', 'متصل بالتلفاز');
-      this.callbacks.onConnected(code);
-      this.send({ type: 'hello', role: 'phone' });
-    };
 
     const pc = new RTCPeerConnection();
     this.localPc = pc;
@@ -785,13 +1092,19 @@ export class PhoneCastSender {
     this.localDc = dc;
 
     dc.onopen = () => {
-      markConnected();
+      if (this.destroyed || attemptSeq !== this.connectAttemptSeq) return;
+      this.send({ type: 'hello', role: 'phone' });
     };
 
     dc.onmessage = (e) => {
       if (this.destroyed) return;
       const msg = this.parseCastMessage(e.data);
-      if (msg) this.callbacks.onMessage(msg);
+      if (!msg) return;
+      if (msg.type === 'ack') {
+        this.completeHandshake(code);
+        return;
+      }
+      this.callbacks.onMessage(msg);
     };
 
     pc.onicecandidate = (e) => {
@@ -810,9 +1123,20 @@ export class PhoneCastSender {
       if (!pkt || pkt.code !== code || pkt.from === this.instanceId) return;
 
       if (pkt.kind === 'connect_ack') {
-        markConnected();
+        // Send exact hello handshake over local channel
+        bc.postMessage({
+          kind: 'msg',
+          code,
+          from: this.instanceId,
+          payload: { type: 'hello', role: 'phone' },
+        });
       } else if (pkt.kind === 'msg') {
-        this.callbacks.onMessage(pkt.payload);
+        const msg = pkt.payload;
+        if (msg.type === 'ack') {
+          this.completeHandshake(code);
+          return;
+        }
+        this.callbacks.onMessage(msg);
       } else if (pkt.kind === 'answer' && this.localPc) {
         try {
           await this.localPc.setRemoteDescription(new RTCSessionDescription(pkt.sdp));
@@ -820,7 +1144,7 @@ export class PhoneCastSender {
             try {
               await this.localPc.addIceCandidate(new RTCIceCandidate(candidate));
             } catch {
-              // ignore stale candidate
+              // ignore
             }
           }
         } catch {
@@ -857,6 +1181,48 @@ export class PhoneCastSender {
     } catch {
       // ignore
     }
+  }
+
+  private resetActiveConnection(): void {
+    this.clearTimeout();
+    if (this.useLocalTransport && this.bc && this.targetCode) {
+      try {
+        this.bc.postMessage({ kind: 'bye', code: this.targetCode, from: this.instanceId });
+      } catch {
+        // ignore
+      }
+    }
+    this.stopMediaStream();
+
+    try {
+      this.dataConn?.close();
+    } catch {
+      // ignore
+    }
+    this.dataConn = null;
+
+    try {
+      this.localDc?.close();
+    } catch {
+      // ignore
+    }
+    this.localDc = null;
+
+    try {
+      this.localPc?.close();
+    } catch {
+      // ignore
+    }
+    this.localPc = null;
+
+    try {
+      this.bc?.close();
+    } catch {
+      // ignore
+    }
+    this.bc = null;
+    this.pendingLocalIce = [];
+    this.handshakeCompleted = false;
   }
 
   private saveLastTvCode(code: string): void {

@@ -67,7 +67,7 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
   const captureRef = useRef<SilentCaptureResult | null>(null);
   const hiddenVideoHostRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const autoPairedRef = useRef(false);
+  const manualDisconnectedRef = useRef(false);
 
   const [codeInput, setCodeInput] = useState<string>(initialPairCode ?? '');
   const [lastTvCode, setLastTvCode] = useState<string | null>(() => {
@@ -81,6 +81,7 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
 
   const [status, setStatus] = useState<PeerConnectionStatus>('idle');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [connectedCode, setConnectedCode] = useState<string | null>(null);
 
   // Media Picker & Playback State
@@ -172,20 +173,27 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
     });
   }, []);
 
-  // Initialize PeerJS Phone Sender once
+  // Initialize PeerJS Phone Sender with React StrictMode cancellation guard
   useEffect(() => {
+    let cancelled = false;
+
     const sender = new PhoneCastSender({
-      onStatusChange: (nextStatus, message) => {
+      onStatusChange: (nextStatus, message, nextErrorCode) => {
+        if (cancelled) return;
         setStatus(nextStatus);
         setStatusMessage(message ?? null);
+        setErrorCode(nextErrorCode ?? null);
       },
       onConnected: (tvCode) => {
+        if (cancelled) return;
         setConnectedCode(tvCode);
         setLastTvCode(tvCode);
+        setErrorCode(null);
         setMediaError(null);
         triggerHaptic([10, 30, 12]);
       },
       onDisconnected: () => {
+        if (cancelled) return;
         setConnectedCode(null);
         setDimmerOpen(false);
         setSubtitleDrawerOpen(false);
@@ -194,6 +202,7 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
         setShowSourcePicker(true);
       },
       onMessage: (msg: CastMessage) => {
+        if (cancelled) return;
         if (msg.type === 'tv_feedback') {
           if (typeof msg.currentTime === 'number') setCurrentTime(msg.currentTime);
           if (typeof msg.duration === 'number') setDuration(msg.duration);
@@ -281,30 +290,31 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
 
     senderRef.current = sender;
 
+    // Auto-connect immediately when opened via QR code (?pair=XXXX), safe across StrictMode remounts
+    if (initialPairCode && isValidPairingCode(initialPairCode) && !manualDisconnectedRef.current) {
+      sender.connect(initialPairCode);
+    }
+
     return () => {
+      cancelled = true;
       disposeCapture();
       sender.destroy();
       senderRef.current = null;
     };
-  }, [disposeCapture, broadcastState]);
+  }, [initialPairCode, disposeCapture, broadcastState]);
 
   const connectToCode = useCallback((code: string) => {
     if (!isValidPairingCode(code)) {
       setStatus('error');
+      setErrorCode('invalid-code');
       setStatusMessage('أدخل كود الربط المكوّن من 4 أرقام الظاهر على التلفاز.');
       return;
     }
+    manualDisconnectedRef.current = false;
+    setErrorCode(null);
     setStatusMessage(null);
     senderRef.current?.connect(code);
   }, []);
-
-  // Auto-connect immediately when opened via QR code (?pair=XXXX)
-  useEffect(() => {
-    if (initialPairCode && isValidPairingCode(initialPairCode) && !autoPairedRef.current) {
-      autoPairedRef.current = true;
-      connectToCode(initialPairCode);
-    }
-  }, [initialPairCode, connectToCode]);
 
   // Keyboard support for pairing keypad
   useEffect(() => {
@@ -625,6 +635,7 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
   };
 
   const handleDisconnectTv = () => {
+    manualDisconnectedRef.current = true;
     disposeCapture();
     senderRef.current?.disconnect(true);
     setConnectedCode(null);
@@ -700,18 +711,21 @@ export function PhoneRemoteView({ initialPairCode, onSwitchToTv }: PhoneRemoteVi
               </SpringButton>
             )}
 
-            {/* Calm status / error message */}
+            {/* Honest connection status / diagnostic error banner */}
             {statusMessage && (
-              <p
+              <div
                 role={status === 'error' ? 'alert' : 'status'}
+                data-testid="phone-status-banner"
+                data-status={status}
+                data-error-code={errorCode ?? ''}
                 className={`mt-5 rounded-2xl border px-4 py-3 text-xs font-medium leading-relaxed ${
                   status === 'error'
                     ? 'border-rose-400/25 bg-[#0E111A] text-rose-300'
                     : 'border-[#7AB8FF]/25 bg-[#0E111A] text-[#7AB8FF]'
                 }`}
               >
-                {statusMessage}
-              </p>
+                <p>{statusMessage}</p>
+              </div>
             )}
           </div>
 

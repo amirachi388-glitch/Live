@@ -19,7 +19,7 @@ test('pairing code generation and validation enforce 4-digit range 1000-9999', (
   assert.equal(isValidPairingCode('4829'), true);
   assert.equal(isValidPairingCode('482'), false);
   assert.equal(isValidPairingCode('abcd'), false);
-  assert.equal(buildTvPeerId('4829'), 'darcast-tv-4829');
+  assert.equal(buildTvPeerId('4829'), 'darcast-v2-tv-4829');
 });
 
 test('buildPairUrl and time/speed/offset formatting', () => {
