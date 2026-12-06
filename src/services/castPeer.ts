@@ -14,27 +14,95 @@ const LOCAL_SIGNAL_CHANNEL = 'darcast-local-webrtc-v2';
 export const getTvPeerId = (code: string): string => `darcast-v2-tv-${code.trim()}`;
 
 /**
- * Reliable PeerJS signaling & WebRTC STUN configuration for home Wi-Fi, Android TV, and desktop browsers.
+ * Single shared PeerJS + WebRTC STUN/TURN configuration used identically by both TV and Phone.
+ * Includes UDP, TCP, and port 443 TURN relays so home Wi-Fi routers with client isolation or
+ * symmetric NAT can traverse reliably.
  */
-export const PEER_OPTIONS: PeerOptions = {
+export const PEER_CONFIG: PeerOptions = {
   secure: true,
   debug: 1,
   config: {
+    iceCandidatePoolSize: 10,
+    iceTransportPolicy: 'all',
     iceServers: [
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:stun2.l.google.com:19302' },
-      { urls: 'stun:stun.cloudflare.com:3478' },
+      { urls: 'stun:openrelay.metered.ca:80' },
+      {
+        urls: 'turn:openrelay.metered.ca:80',
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443',
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
+      {
+        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+        username: 'openrelayproject',
+        credential: 'openrelayproject',
+      },
     ],
   },
 };
 
-export const PHONE_CONNECT_TIMEOUT_MS = 18000;
+export const PHONE_CONNECT_TIMEOUT_MS = 25000;
 export const TV_RECONNECT_INTERVAL_MS = 4000;
 export const HEARTBEAT_INTERVAL_MS = 20000;
+export const ICE_RESTART_GRACE_MS = 5500;
 
-export function formatPeerErrorDiagnostic(errorCode: string, tvCode?: string): string {
+export interface IceCandidateStats {
+  host: number;
+  srflx: number;
+  relay: number;
+}
+
+export function createEmptyIceStats(): IceCandidateStats {
+  return { host: 0, srflx: 0, relay: 0 };
+}
+
+/**
+ * Extracts ICE candidate type ('host' | 'srflx' | 'relay') from either RTCIceCandidate.type
+ * or the raw SDP candidate string (fallback for older Android TV WebView / TV Bro builds).
+ */
+export function parseIceCandidateType(
+  candidate: { type?: string | null; candidate?: string | null } | string | null | undefined
+): keyof IceCandidateStats | null {
+  if (!candidate) return null;
+
+  if (typeof candidate !== 'string') {
+    const directType = candidate.type?.toLowerCase();
+    if (directType === 'host' || directType === 'srflx' || directType === 'relay') {
+      return directType;
+    }
+    if (candidate.candidate) {
+      return parseIceCandidateType(candidate.candidate);
+    }
+    return null;
+  }
+
+  const match = /\btyp\s+(host|srflx|relay)\b/i.exec(candidate);
+  if (!match) return null;
+  const kind = match[1].toLowerCase();
+  if (kind === 'host' || kind === 'srflx' || kind === 'relay') {
+    return kind;
+  }
+  return null;
+}
+
+export function formatIceStatsSummary(stats: IceCandidateStats): string {
+  return `[host:${stats.host} srflx:${stats.srflx} relay:${stats.relay}]`;
+}
+
+export function formatPeerErrorDiagnostic(
+  errorCode: string,
+  tvCode?: string,
+  iceStats?: IceCandidateStats
+): string {
   const normalized = (errorCode || 'unknown').trim().toLowerCase();
+  const iceSuffix = iceStats ? ` ${formatIceStatsSummary(iceStats)}` : '';
+
   switch (normalized) {
     case 'peer-unavailable':
       return tvCode
@@ -51,14 +119,42 @@ export function formatPeerErrorDiagnostic(errorCode: string, tvCode?: string): s
     case 'disconnected':
       return 'انقطع الاتصال بخادم الربط (disconnected)';
     case 'ice-failed':
-      return 'جدار الحماية أو الشبكة منع الربط المباشر (ice-failed)';
+      return `جدار الحماية أو الشبكة منع الربط المباشر (ice-failed${iceSuffix})`;
     case 'timeout':
-      return 'انتهت مهلة الاتصال — تأكد من ظهور الحالة الخضراء على التلفاز (timeout)';
+      return `انتهت مهلة الاتصال — تأكد من ظهور الحالة الخضراء على التلفاز (timeout${iceSuffix})`;
     case 'webrtc':
-      return 'تعذّر إنشاء قناة WebRTC المباشرة (webrtc)';
+      return `تعذّر إنشاء قناة WebRTC المباشرة (webrtc${iceSuffix})`;
     default:
-      return `تعذّر إتمام الربط (${normalized})`;
+      return `تعذّر إتمام الربط (${normalized}${iceSuffix})`;
   }
+}
+
+async function mergeStatsFromPeerConnection(
+  pc: RTCPeerConnection | undefined,
+  eventStats: IceCandidateStats
+): Promise<IceCandidateStats> {
+  const merged: IceCandidateStats = { ...eventStats };
+  if (!pc || typeof pc.getStats !== 'function') {
+    return merged;
+  }
+  try {
+    const report = await pc.getStats();
+    const counted: IceCandidateStats = createEmptyIceStats();
+    report.forEach((stat) => {
+      if (stat.type === 'local-candidate') {
+        const candidateType = (stat as { candidateType?: string }).candidateType?.toLowerCase();
+        if (candidateType === 'host' || candidateType === 'srflx' || candidateType === 'relay') {
+          counted[candidateType] += 1;
+        }
+      }
+    });
+    merged.host = Math.max(merged.host, counted.host);
+    merged.srflx = Math.max(merged.srflx, counted.srflx);
+    merged.relay = Math.max(merged.relay, counted.relay);
+  } catch {
+    // Ignore browser getStats restrictions
+  }
+  return merged;
 }
 
 type LocalSignalPacket =
@@ -220,7 +316,7 @@ export class TvCastHost {
       // ignore
     }
 
-    const peer = new Peer(peerId, PEER_OPTIONS);
+    const peer = new Peer(peerId, PEER_CONFIG);
     this.peer = peer;
 
     peer.on('open', () => {
@@ -257,6 +353,30 @@ export class TvCastHost {
       }
       this.dataConn = conn;
       this.phoneHandshakeDone = false;
+
+      // Monitor TV-side ICE state: ignore transient 'disconnected' and attempt one restartIce() on 'failed'
+      let tvIceMonitorPc: RTCPeerConnection | null = null;
+      let tvIceRestartAttempted = false;
+      const attachTvIceRecovery = () => {
+        const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
+        if (!pc || pc === tvIceMonitorPc) return;
+        tvIceMonitorPc = pc;
+        const onIceChange = () => {
+          if (this.destroyed || this.dataConn !== conn) return;
+          if (pc.iceConnectionState === 'failed' && !tvIceRestartAttempted) {
+            tvIceRestartAttempted = true;
+            try {
+              pc.restartIce?.();
+            } catch {
+              // ignore unsupported restartIce
+            }
+          }
+        };
+        pc.addEventListener('iceconnectionstatechange', onIceChange);
+      };
+      attachTvIceRecovery();
+      window.setTimeout(attachTvIceRecovery, 50);
+      window.setTimeout(attachTvIceRecovery, 250);
 
       const completeHandshake = () => {
         if (this.destroyed || this.dataConn !== conn) return;
@@ -716,7 +836,9 @@ export class PhoneCastSender {
   private destroyed = false;
   private handshakeCompleted = false;
   private connectTimeoutId: number | null = null;
+  private iceFailGraceTimerId: number | null = null;
   private connectAttemptSeq = 0;
+  private currentIceStats: IceCandidateStats = createEmptyIceStats();
 
   // Same-browser local WebRTC fallback
   private bc: BroadcastChannel | null = null;
@@ -894,7 +1016,7 @@ export class PhoneCastSender {
     this.peerOpen = false;
 
     return new Promise<Peer>((resolve, reject) => {
-      const peer = new Peer(PEER_OPTIONS);
+      const peer = new Peer(PEER_CONFIG);
       this.peer = peer;
 
       let settled = false;
@@ -934,10 +1056,12 @@ export class PhoneCastSender {
   }
 
   private async connectViaPeerJs(code: string, attemptSeq: number): Promise<void> {
-    this.clearTimeout();
+    this.clearTimers();
+    this.currentIceStats = createEmptyIceStats();
+
     this.connectTimeoutId = window.setTimeout(() => {
       if (this.destroyed || attemptSeq !== this.connectAttemptSeq || this.handshakeCompleted) return;
-      this.failConnection('timeout', code);
+      void this.failConnectionWithIceStats('timeout', code);
     }, PHONE_CONNECT_TIMEOUT_MS);
 
     let peer: Peer;
@@ -952,32 +1076,87 @@ export class PhoneCastSender {
     if (this.destroyed || attemptSeq !== this.connectAttemptSeq) return;
 
     const tvPeerId = getTvPeerId(code);
-    // Step 2: Explicitly use JSON serialization & reliable DataChannel (never binary default)
+    // Explicitly use JSON serialization & reliable DataChannel without restrictive extra options
     const conn = peer.connect(tvPeerId, {
       serialization: 'json',
       reliable: true,
     });
     this.dataConn = conn;
 
-    // Monitor ICE state for accurate firewall/NAT diagnostics (`ice-failed`)
+    // Track ICE candidate types (host/srflx/relay) & recover from first 'failed' via single restartIce().
+    // Never fail prematurely on transient 'disconnected' ICE states.
+    let iceMonitorAttachedPc: RTCPeerConnection | null = null;
+    let iceRestartAttempted = false;
+
     const attachIceMonitor = () => {
       const pc = (conn as unknown as { peerConnection?: RTCPeerConnection }).peerConnection;
-      if (!pc) return;
-      const checkIce = () => {
+      if (!pc || pc === iceMonitorAttachedPc) return;
+      iceMonitorAttachedPc = pc;
+
+      pc.addEventListener('icecandidate', (event: RTCPeerConnectionIceEvent) => {
+        if (this.destroyed || this.dataConn !== conn) return;
+        const kind = parseIceCandidateType(event.candidate);
+        if (kind) {
+          this.currentIceStats[kind] += 1;
+        }
+      });
+
+      const handleIceStateChange = () => {
         if (this.destroyed || this.dataConn !== conn || this.handshakeCompleted) return;
-        if (pc.iceConnectionState === 'failed' || pc.connectionState === 'failed') {
-          this.failConnection('ice-failed', code);
+        const iceState = pc.iceConnectionState;
+
+        // Ignore transient 'disconnected', 'new', 'checking' states — allow TURN/443 time to connect
+        if (iceState === 'connected' || iceState === 'completed') {
+          this.clearIceGraceTimer();
+          return;
+        }
+
+        if (iceState === 'failed') {
+          if (!iceRestartAttempted) {
+            iceRestartAttempted = true;
+            try {
+              pc.restartIce?.();
+            } catch {
+              // ignore if browser does not support restartIce
+            }
+
+            // If ICE stays stuck in 'failed' after restartIce() grace window, surface real diagnostic
+            this.clearIceGraceTimer();
+            this.iceFailGraceTimerId = window.setTimeout(() => {
+              if (
+                this.destroyed ||
+                this.dataConn !== conn ||
+                attemptSeq !== this.connectAttemptSeq ||
+                this.handshakeCompleted
+              ) {
+                return;
+              }
+              if (pc.iceConnectionState === 'failed') {
+                void this.failConnectionWithIceStats('ice-failed', code);
+              }
+            }, ICE_RESTART_GRACE_MS);
+            return;
+          }
+
+          // Second explicit 'failed' transition after restartIce() -> report definitive ice-failed
+          this.clearIceGraceTimer();
+          void this.failConnectionWithIceStats('ice-failed', code);
         }
       };
-      pc.addEventListener('iceconnectionstatechange', checkIce);
-      pc.addEventListener('connectionstatechange', checkIce);
-    };
-    attachIceMonitor();
 
-    // Step 3: On conn.open, immediately send handshake `{ type: 'hello' }` and await TV's `{ type: 'ack' }`
+      pc.addEventListener('iceconnectionstatechange', handleIceStateChange);
+    };
+
+    attachIceMonitor();
+    // PeerJS initializes conn.peerConnection asynchronously in some builds; re-check briefly
+    window.setTimeout(attachIceMonitor, 50);
+    window.setTimeout(attachIceMonitor, 250);
+
+    // On conn.open, immediately send handshake `{ type: 'hello' }` and await TV's `{ type: 'ack' }`
     conn.on('open', () => {
       if (this.destroyed || this.dataConn !== conn || attemptSeq !== this.connectAttemptSeq) return;
       attachIceMonitor();
+      this.clearIceGraceTimer();
       try {
         conn.send({ type: 'hello', role: 'phone' } satisfies CastMessage);
       } catch {
@@ -999,7 +1178,6 @@ export class PhoneCastSender {
         return;
       }
 
-      // If TV sent any valid cast message before/alongside ack, also mark handshake complete
       if (!this.handshakeCompleted && msg.type === 'hello') {
         this.completeHandshake(code);
         return;
@@ -1010,7 +1188,7 @@ export class PhoneCastSender {
 
     conn.on('close', () => {
       if (this.destroyed || this.dataConn !== conn) return;
-      this.clearTimeout();
+      this.clearTimers();
       if (this.handshakeCompleted) {
         this.handshakeCompleted = false;
         this.callbacks.onStatusChange('disconnected', 'انقطع الاتصال بشاشة التلفاز.', null);
@@ -1021,21 +1199,33 @@ export class PhoneCastSender {
     conn.on('error', (err) => {
       if (this.destroyed || this.dataConn !== conn) return;
       const errType = (err as { type?: string })?.type || 'webrtc';
-      this.failConnection(errType, code);
+      void this.failConnectionWithIceStats(errType, code);
     });
   }
 
   private completeHandshake(code: string): void {
     if (this.destroyed || this.handshakeCompleted) return;
     this.handshakeCompleted = true;
-    this.clearTimeout();
+    this.clearTimers();
     this.saveLastTvCode(code);
     this.callbacks.onStatusChange('connected', 'متصل بالتلفاز', null);
     this.callbacks.onConnected(code);
   }
 
-  private failConnection(errorCode: string, tvCode: string): void {
-    this.clearTimeout();
+  private async failConnectionWithIceStats(errorCode: string, tvCode: string): Promise<void> {
+    const pc = (this.dataConn as unknown as { peerConnection?: RTCPeerConnection } | null)
+      ?.peerConnection;
+    const stats = await mergeStatsFromPeerConnection(pc, this.currentIceStats);
+    if (this.destroyed || this.handshakeCompleted) return;
+    this.failConnection(errorCode, tvCode, stats);
+  }
+
+  private failConnection(
+    errorCode: string,
+    tvCode: string,
+    iceStats?: IceCandidateStats
+  ): void {
+    this.clearTimers();
     try {
       this.dataConn?.close();
     } catch {
@@ -1045,8 +1235,8 @@ export class PhoneCastSender {
     this.handshakeCompleted = false;
     this.callbacks.onStatusChange(
       'error',
-      formatPeerErrorDiagnostic(errorCode, tvCode),
-      errorCode
+      formatPeerErrorDiagnostic(errorCode, tvCode, iceStats),
+      iceStats ? `${errorCode} ${formatIceStatsSummary(iceStats)}` : errorCode
     );
   }
 
@@ -1184,7 +1374,8 @@ export class PhoneCastSender {
   }
 
   private resetActiveConnection(): void {
-    this.clearTimeout();
+    this.clearTimers();
+    this.currentIceStats = createEmptyIceStats();
     if (this.useLocalTransport && this.bc && this.targetCode) {
       try {
         this.bc.postMessage({ kind: 'bye', code: this.targetCode, from: this.instanceId });
@@ -1248,10 +1439,18 @@ export class PhoneCastSender {
     return null;
   }
 
-  private clearTimeout(): void {
+  private clearIceGraceTimer(): void {
+    if (this.iceFailGraceTimerId !== null) {
+      window.clearTimeout(this.iceFailGraceTimerId);
+      this.iceFailGraceTimerId = null;
+    }
+  }
+
+  private clearTimers(): void {
     if (this.connectTimeoutId !== null) {
       window.clearTimeout(this.connectTimeoutId);
       this.connectTimeoutId = null;
     }
+    this.clearIceGraceTimer();
   }
 }

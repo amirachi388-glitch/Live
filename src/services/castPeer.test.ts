@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  formatIceStatsSummary,
   formatPeerErrorDiagnostic,
   getTvPeerId,
   HEARTBEAT_INTERVAL_MS,
-  PEER_OPTIONS,
+  parseIceCandidateType,
+  PEER_CONFIG,
   PHONE_CONNECT_TIMEOUT_MS,
   TV_RECONNECT_INTERVAL_MS,
 } from './castPeer';
@@ -14,35 +16,82 @@ test('getTvPeerId produces unified darcast-v2-tv-XXXX ID with whitespace trimmed
   assert.equal(getTvPeerId(' 1024 '), 'darcast-v2-tv-1024');
 });
 
-test('PEER_OPTIONS enforces secure signaling, debug level 1, and 4 explicit STUN servers', () => {
-  assert.equal(PEER_OPTIONS.secure, true);
-  assert.equal(PEER_OPTIONS.debug, 1);
+test('PEER_CONFIG enforces secure signaling, ICE pool/policy, and full STUN + TURN UDP/TCP/443 list', () => {
+  assert.equal(PEER_CONFIG.secure, true);
+  assert.equal(PEER_CONFIG.config?.iceCandidatePoolSize, 10);
+  assert.equal(PEER_CONFIG.config?.iceTransportPolicy, 'all');
 
-  const iceServers = (PEER_OPTIONS.config?.iceServers ?? []) as RTCIceServer[];
-  const urls = iceServers.map((s: RTCIceServer) => s.urls);
-  assert.deepEqual(urls, [
-    'stun:stun.l.google.com:19302',
-    'stun:stun1.l.google.com:19302',
-    'stun:stun2.l.google.com:19302',
-    'stun:stun.cloudflare.com:3478',
+  const iceServers = (PEER_CONFIG.config?.iceServers ?? []) as RTCIceServer[];
+  assert.deepEqual(iceServers, [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:openrelay.metered.ca:80' },
+    {
+      urls: 'turn:openrelay.metered.ca:80',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turn:openrelay.metered.ca:443',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
   ]);
 });
 
-test('connection timeout, reconnect cadence, and heartbeat intervals match reliability spec', () => {
-  assert.equal(PHONE_CONNECT_TIMEOUT_MS, 18000);
+test('connection timeout is 25s for TURN 443 traversal alongside reconnect & heartbeat intervals', () => {
+  assert.equal(PHONE_CONNECT_TIMEOUT_MS, 25000);
   assert.equal(TV_RECONNECT_INTERVAL_MS, 4000);
   assert.ok(HEARTBEAT_INTERVAL_MS >= 15000 && HEARTBEAT_INTERVAL_MS <= 30000);
 });
 
-test('formatPeerErrorDiagnostic returns concise Arabic guidance with real diagnostic code', () => {
+test('parseIceCandidateType extracts host, srflx, and relay from object type or SDP candidate string', () => {
+  assert.equal(parseIceCandidateType({ type: 'host' }), 'host');
+  assert.equal(parseIceCandidateType({ type: 'srflx' }), 'srflx');
+  assert.equal(parseIceCandidateType({ type: 'relay' }), 'relay');
+  assert.equal(
+    parseIceCandidateType({
+      candidate:
+        'candidate:842163049 1 udp 1677729535 203.0.113.10 54321 typ srflx raddr 192.168.1.5 rport 54321',
+    }),
+    'srflx'
+  );
+  assert.equal(
+    parseIceCandidateType(
+      'candidate:1467250027 1 tcp 33562623 198.51.100.2 443 typ relay raddr 203.0.113.10 rport 50123'
+    ),
+    'relay'
+  );
+  assert.equal(
+    parseIceCandidateType('candidate:1 1 udp 2122260223 192.168.1.5 55110 typ host'),
+    'host'
+  );
+  assert.equal(parseIceCandidateType(null), null);
+  assert.equal(parseIceCandidateType(''), null);
+});
+
+test('formatPeerErrorDiagnostic appends concise ICE candidate diagnostics on WebRTC/timeout errors', () => {
   assert.equal(
     formatPeerErrorDiagnostic('peer-unavailable', '4829'),
     'الكود 4829 غير نشط على التلفاز (peer-unavailable)'
   );
   assert.match(formatPeerErrorDiagnostic('network'), /\(network\)/);
   assert.match(formatPeerErrorDiagnostic('server-error'), /\(server-error\)/);
-  assert.match(formatPeerErrorDiagnostic('socket-error'), /\(socket-error\)/);
   assert.match(formatPeerErrorDiagnostic('disconnected'), /\(disconnected\)/);
-  assert.match(formatPeerErrorDiagnostic('ice-failed'), /\(ice-failed\)/);
-  assert.match(formatPeerErrorDiagnostic('timeout'), /\(timeout\)/);
+
+  const zeroRelay = { host: 2, srflx: 1, relay: 0 };
+  assert.equal(formatIceStatsSummary(zeroRelay), '[host:2 srflx:1 relay:0]');
+  assert.equal(
+    formatPeerErrorDiagnostic('ice-failed', '4829', zeroRelay),
+    'جدار الحماية أو الشبكة منع الربط المباشر (ice-failed [host:2 srflx:1 relay:0])'
+  );
+  assert.equal(
+    formatPeerErrorDiagnostic('timeout', '4829', { host: 1, srflx: 0, relay: 2 }),
+    'انتهت مهلة الاتصال — تأكد من ظهور الحالة الخضراء على التلفاز (timeout [host:1 srflx:0 relay:2])'
+  );
 });
