@@ -13,37 +13,44 @@ const LOCAL_SIGNAL_CHANNEL = 'darcast-local-webrtc-v2';
  */
 export const getTvPeerId = (code: string): string => `darcast-v2-tv-${code.trim()}`;
 
+const TURN_USERNAME = '4fd7e8ead013a5bbb1359172';
+const TURN_CREDENTIAL = '0I5VxHa/vzljYuo2';
+
+const iceServers: RTCIceServer[] = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun.relay.metered.ca:80' },
+  {
+    urls: 'turn:global.relay.metered.ca:80',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+  {
+    urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+  {
+    urls: 'turn:global.relay.metered.ca:443',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+  {
+    urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+    username: TURN_USERNAME,
+    credential: TURN_CREDENTIAL,
+  },
+];
+
 /**
- * Single shared PeerJS + WebRTC STUN/TURN configuration used identically by both TV and Phone.
- * Includes UDP, TCP, and port 443 TURN relays so home Wi-Fi routers with client isolation or
- * symmetric NAT can traverse reliably.
+ * Single shared PeerJS + WebRTC STUN/TURN/TURNS configuration used identically by both TV and Phone.
  */
 export const PEER_CONFIG: PeerOptions = {
   secure: true,
   debug: 1,
   config: {
+    iceServers,
     iceCandidatePoolSize: 10,
     iceTransportPolicy: 'all',
-    iceServers: [
-      { urls: 'stun:stun.l.google.com:19302' },
-      { urls: 'stun:stun1.l.google.com:19302' },
-      { urls: 'stun:openrelay.metered.ca:80' },
-      {
-        urls: 'turn:openrelay.metered.ca:80',
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443',
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-        username: 'openrelayproject',
-        credential: 'openrelayproject',
-      },
-    ],
   },
 };
 

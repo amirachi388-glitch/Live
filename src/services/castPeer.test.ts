@@ -16,7 +16,7 @@ test('getTvPeerId produces unified darcast-v2-tv-XXXX ID with whitespace trimmed
   assert.equal(getTvPeerId(' 1024 '), 'darcast-v2-tv-1024');
 });
 
-test('PEER_CONFIG enforces secure signaling, ICE pool/policy, and full STUN + TURN UDP/TCP/443 list', () => {
+test('PEER_CONFIG enforces secure signaling, ICE pool/policy, and Metered STUN + TURN/TURNS list', () => {
   assert.equal(PEER_CONFIG.secure, true);
   assert.equal(PEER_CONFIG.config?.iceCandidatePoolSize, 10);
   assert.equal(PEER_CONFIG.config?.iceTransportPolicy, 'all');
@@ -24,22 +24,26 @@ test('PEER_CONFIG enforces secure signaling, ICE pool/policy, and full STUN + TU
   const iceServers = (PEER_CONFIG.config?.iceServers ?? []) as RTCIceServer[];
   assert.deepEqual(iceServers, [
     { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:openrelay.metered.ca:80' },
+    { urls: 'stun:stun.relay.metered.ca:80' },
     {
-      urls: 'turn:openrelay.metered.ca:80',
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
+      urls: 'turn:global.relay.metered.ca:80',
+      username: '4fd7e8ead013a5bbb1359172',
+      credential: '0I5VxHa/vzljYuo2',
     },
     {
-      urls: 'turn:openrelay.metered.ca:443',
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
+      urls: 'turn:global.relay.metered.ca:80?transport=tcp',
+      username: '4fd7e8ead013a5bbb1359172',
+      credential: '0I5VxHa/vzljYuo2',
     },
     {
-      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
+      urls: 'turn:global.relay.metered.ca:443',
+      username: '4fd7e8ead013a5bbb1359172',
+      credential: '0I5VxHa/vzljYuo2',
+    },
+    {
+      urls: 'turns:global.relay.metered.ca:443?transport=tcp',
+      username: '4fd7e8ead013a5bbb1359172',
+      credential: '0I5VxHa/vzljYuo2',
     },
   ]);
 });
